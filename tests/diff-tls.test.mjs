@@ -126,9 +126,10 @@ describe('tls-audit: ephemeral local loopback TLS certificate & trust checks', (
     }
   });
 
-  it('reads trusted cert chain and classifies >=30d as ok, <30d as warning, <14d as critical, <0d as expired', async () => {
-    const okRes = await auditTls('127.0.0.1', { port, servername: 'localhost', ca: serverCertPem });
+  it('reads trusted cert chain via connectHost + remoteAddress and classifies >=30d as ok, <30d as warning, <14d as critical, <0d as expired', async () => {
+    const okRes = await auditTls('localhost', { port, connectHost: '127.0.0.1', servername: 'localhost', ca: serverCertPem });
     assert.equal(okRes.reachable, true);
+    assert.equal(okRes.remoteAddress, '127.0.0.1');
     assert.equal(okRes.authorized, true);
     assert.equal(okRes.authorizationError, null);
     assert.equal(okRes.status, 'ok');
@@ -186,6 +187,17 @@ describe('tls-audit: ephemeral local loopback TLS certificate & trust checks', (
     assert.ok(html.includes('Authorization Error:'));
     assert.ok(!html.includes('ApexHive'));
     assert.ok(!/0x[0-9a-fA-F]{40}/.test(html));
+
+    const proxyPathRes = await auditTls('proxy-test.example', {
+      port,
+      connectHost: '127.0.0.1',
+      servername: 'localhost',
+      ca: serverCertPem
+    });
+    assert.equal(proxyPathRes.reachable, true);
+    assert.equal(proxyPathRes.authorized, true);
+    assert.equal(proxyPathRes.remoteAddress, '127.0.0.1');
+    assert.equal(proxyPathRes.status, 'proxy_unverified');
   });
 });
 
@@ -211,6 +223,7 @@ describe('diff: snapshot creation, persistence, and drift detection', () => {
 
       const dns1 = await auditDns('guard.example', { selectors: ['google'], resolver: baseResolver });
       const snap1 = createSnapshot(dns1, null);
+      assert.equal(snap1.trustedResolver, true);
       const snapPath = path.join(tmpDir, 'dmarczero.snapshot.json');
       await saveSnapshot(snapPath, snap1);
       const loaded = await loadSnapshot(snapPath);
@@ -237,6 +250,13 @@ describe('diff: snapshot creation, persistence, and drift detection', () => {
       assert.equal(drift.hasDrift, true);
       assert.ok(drift.changes.some((c) => c.field === 'dns.spfRecord'));
       assert.ok(drift.changes.some((c) => c.field === 'dns.dmarcRecord'));
+
+      // Legacy snapshot without trustedResolver must be rejected unless force: true
+      const legacyBaseline = { ...loaded };
+      delete legacyBaseline.trustedResolver;
+      assert.throws(() => diffSnapshots(legacyBaseline, snap2), /trustedResolver|legacy/i);
+      const forcedDrift = diffSnapshots(legacyBaseline, snap2, { force: true });
+      assert.equal(forcedDrift.hasDrift, true);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

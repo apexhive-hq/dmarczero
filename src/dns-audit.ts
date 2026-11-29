@@ -17,9 +17,16 @@ export interface DnsResolver {
   resolveTxt(hostname: string): Promise<string[][]>;
   resolveMx(hostname: string): Promise<MxRecord[]>;
   resolveCaa(hostname: string): Promise<CaaRecord[]>;
+  lookupAddress?(hostname: string): Promise<string | null>;
 }
 
 export type Severity = 'ok' | 'warn' | 'error';
+export type DnsResolutionStatus = 'ok' | 'missing' | 'nxdomain' | 'resolver_error' | 'untrusted';
+
+export interface DnsLookupError {
+  code: string;
+  message: string;
+}
 
 export interface AuditFinding {
   code: string;
@@ -43,6 +50,8 @@ export interface SpfAuditResult {
   lookupCount: number;
   maxLookups: number;
   status: Severity;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
   allQualifier: string | null;
   loops: string[];
   tree: SpfLookupNode | null;
@@ -61,6 +70,8 @@ export interface DmarcAuditResult {
   rua: string[];
   ruf: string[];
   status: Severity;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
   findings: AuditFinding[];
 }
 
@@ -81,6 +92,8 @@ export interface MtaStsResult {
   record: string | null;
   id: string | null;
   status: Severity;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
 }
 
 export interface TlsRptResult {
@@ -88,18 +101,29 @@ export interface TlsRptResult {
   record: string | null;
   rua: string[];
   status: Severity;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
 }
 
 export interface CaaAuditResult {
   present: boolean;
   records: CaaRecord[];
   status: Severity;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
+}
+
+export interface MxAuditResult {
+  present: boolean;
+  resolutionStatus: DnsResolutionStatus;
+  lookupError: DnsLookupError | null;
 }
 
 export interface DnsAuditReport {
   domain: string;
   auditedAt: string;
   mx: MxRecord[];
+  mxAudit: MxAuditResult;
   spf: SpfAuditResult;
   dmarc: DmarcAuditResult;
   dkim: DkimSelectorResult[];
@@ -107,6 +131,7 @@ export interface DnsAuditReport {
   tlsRpt: TlsRptResult;
   caa: CaaAuditResult;
   score: number;
+  resolverAnomalies: string[];
   findings: AuditFinding[];
 }
 
@@ -115,6 +140,8 @@ export interface DnsAuditOptions {
   resolver?: DnsResolver;
   timeoutMs?: number;
   maxSpfDepth?: number;
+  probeSystemResolver?: boolean;
+  systemLookupAddress?: (hostname: string) => Promise<string | null>;
 }
 
 export const DEFAULT_DKIM_SELECTORS = [
@@ -127,12 +154,200 @@ export const DEFAULT_DKIM_SELECTORS = [
   'k1'
 ];
 
+export interface DohResolverOptions {
+  endpoint?: string;
+  timeoutMs?: number;
+  fetchFn?: typeof fetch;
+}
+
+export const DEFAULT_DOH_ENDPOINT = 'https://cloudflare-dns.com/dns-query';
+
 function createDefaultResolver(): DnsResolver {
   return {
     resolveTxt: (hostname: string) => dns.resolveTxt(hostname),
     resolveMx: (hostname: string) => dns.resolveMx(hostname),
-    resolveCaa: (hostname: string) => dns.resolveCaa(hostname) as Promise<CaaRecord[]>
+    resolveCaa: (hostname: string) => dns.resolveCaa(hostname) as Promise<CaaRecord[]>,
+    lookupAddress: (hostname: string) => dns.lookup(hostname).then((r) => r.address).catch(() => null)
   };
+}
+
+function makeDnsCodedError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function parseDohTxtChunks(rawData: string): string[] {
+  const chunks: string[] = [];
+  const re = /"((?:[^"\\]|\\.)*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawData)) !== null) {
+    chunks.push((m[1] ?? '').replace(/\\(.)/g, '$1'));
+  }
+  if (chunks.length > 0) return chunks;
+  return [rawData.replace(/^"|"$/g, '')];
+}
+
+function parseDohCaaRecord(rawData: string): CaaRecord | null {
+  const m = /^(\d+)\s+(issue|issuewild|iodef)\s+"([^"]*)"/i.exec(rawData.trim());
+  if (!m) return null;
+  const critical = Number.parseInt(m[1] ?? '0', 10) || 0;
+  const tag = (m[2] ?? '').toLowerCase();
+  const val = m[3] ?? '';
+  if (tag === 'issue') return { critical, issue: val };
+  if (tag === 'issuewild') return { critical, issuewild: val };
+  if (tag === 'iodef') return { critical, iodef: val };
+  return null;
+}
+
+/**
+ * Zero-dependency DNS-over-HTTPS (DoH) resolver using Node's built-in fetch().
+ * Useful behind proxied or fake-IP system DNS resolvers where UDP/stub TXT queries fail.
+ */
+export function createDohResolver(options: DohResolverOptions = {}): DnsResolver {
+  const endpoint = options.endpoint ?? DEFAULT_DOH_ENDPOINT;
+  const parsedEndpoint = new URL(endpoint);
+  if (parsedEndpoint.protocol !== 'https:') {
+    throw new Error(`DoH endpoint must use HTTPS: ${endpoint}`);
+  }
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const fetchImpl = options.fetchFn ?? fetch;
+
+  async function query(hostname: string, type: 'TXT' | 'MX' | 'CAA', typeCode: number): Promise<string[]> {
+    const url = `${endpoint}?name=${encodeURIComponent(hostname)}&type=${type}`;
+    let resp: Response;
+    try {
+      resp = await fetchImpl(url, {
+        headers: { accept: 'application/dns-json' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw makeDnsCodedError('EDOH_NETWORK', `DoH query failed for ${type} ${hostname}: ${msg}`);
+    }
+
+    if (resp.status >= 300 && resp.status < 400) {
+      throw makeDnsCodedError('EDOH_REDIRECT', `Blocked redirect from DoH endpoint (HTTP ${resp.status})`);
+    }
+    if (!resp.ok) {
+      throw makeDnsCodedError('EDOH_HTTP', `DoH HTTP ${resp.status} for ${type} ${hostname}`);
+    }
+
+    const body = (await resp.json()) as {
+      Status?: number;
+      Answer?: Array<{ type?: number; data?: string }>;
+    };
+
+    if (body.Status === 3) {
+      throw makeDnsCodedError('NXDOMAIN', `queryTxt NXDOMAIN ${hostname}`);
+    }
+    if (body.Status === 2) {
+      throw makeDnsCodedError('ESERVFAIL', `queryTxt ESERVFAIL ${hostname}`);
+    }
+    if (body.Status === 5) {
+      throw makeDnsCodedError('EREFUSED', `queryTxt EREFUSED ${hostname}`);
+    }
+    if (typeof body.Status === 'number' && body.Status !== 0) {
+      throw makeDnsCodedError(`EDOH_STATUS_${body.Status}`, `DoH status ${body.Status} for ${type} ${hostname}`);
+    }
+
+    const answers = (body.Answer ?? [])
+      .filter((a) => a.type === undefined || a.type === typeCode)
+      .map((a) => a.data ?? '')
+      .filter(Boolean);
+
+    if (answers.length === 0) {
+      throw makeDnsCodedError('ENODATA', `query${type} ENODATA ${hostname}`);
+    }
+    return answers;
+  }
+
+  return {
+    async resolveTxt(hostname: string): Promise<string[][]> {
+      const raw = await query(hostname, 'TXT', 16);
+      return raw.map(parseDohTxtChunks);
+    },
+    async resolveMx(hostname: string): Promise<MxRecord[]> {
+      const raw = await query(hostname, 'MX', 15);
+      const out: MxRecord[] = [];
+      for (const item of raw) {
+        const m = /^(\d+)\s+(\S+)$/.exec(item.trim());
+        if (!m) continue;
+        out.push({
+          priority: Number.parseInt(m[1] ?? '0', 10) || 0,
+          exchange: (m[2] ?? '').replace(/\.$/, '')
+        });
+      }
+      return out;
+    },
+    async resolveCaa(hostname: string): Promise<CaaRecord[]> {
+      const raw = await query(hostname, 'CAA', 257);
+      return raw.map(parseDohCaaRecord).filter((r): r is CaaRecord => r !== null);
+    },
+    async lookupAddress(hostname: string): Promise<string | null> {
+      const url = `${endpoint}?name=${encodeURIComponent(hostname)}&type=A`;
+      let resp: Response;
+      try {
+        resp = await fetchImpl(url, {
+          headers: { accept: 'application/dns-json' },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw makeDnsCodedError('EDOH_NETWORK', `DoH A lookup failed for ${hostname}: ${msg}`);
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        throw makeDnsCodedError('EDOH_REDIRECT', `Blocked redirect from DoH endpoint (HTTP ${resp.status})`);
+      }
+      if (!resp.ok) {
+        throw makeDnsCodedError('EDOH_HTTP', `DoH HTTP ${resp.status} for A ${hostname}`);
+      }
+      const body = (await resp.json()) as {
+        Status?: number;
+        Answer?: Array<{ type?: number; data?: string }>;
+      };
+      if (body.Status === 3) {
+        throw makeDnsCodedError('NXDOMAIN', `queryA NXDOMAIN ${hostname}`);
+      }
+      if (body.Status === 2) {
+        throw makeDnsCodedError('ESERVFAIL', `queryA ESERVFAIL ${hostname}`);
+      }
+      if (body.Status === 5) {
+        throw makeDnsCodedError('EREFUSED', `queryA EREFUSED ${hostname}`);
+      }
+      if (typeof body.Status === 'number' && body.Status !== 0) {
+        throw makeDnsCodedError(`EDOH_STATUS_${body.Status}`, `DoH status ${body.Status} for A ${hostname}`);
+      }
+      const a = (body.Answer ?? []).find((x) => x.type === 1 && x.data);
+      return a?.data ?? null;
+    }
+  };
+}
+
+function classifyDnsError(err: unknown): { isAbsent: boolean; resolutionStatus: DnsResolutionStatus; error: DnsLookupError } {
+  const code = String((err as { code?: string })?.code ?? '').toUpperCase();
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === 'ENODATA') {
+    return { isAbsent: true, resolutionStatus: 'missing', error: { code, message: msg } };
+  }
+  if (code === 'ENOTFOUND' || code === 'NXDOMAIN') {
+    return { isAbsent: true, resolutionStatus: 'nxdomain', error: { code, message: msg } };
+  }
+  const normalizedCode = code || (/timeout/i.test(msg) ? 'ETIMEOUT' : 'DNS_ERROR');
+  return { isAbsent: false, resolutionStatus: 'resolver_error', error: { code: normalizedCode, message: msg } };
+}
+
+export function isFakeOrLoopbackResolvedIp(ip: string | null): boolean {
+  if (!ip) return false;
+  const clean = ip.trim().toLowerCase();
+  if (clean === '::1' || clean === '0.0.0.0') return true;
+  if (clean.startsWith('127.')) return true;
+  // 198.18.0.0/15 (RFC 2544 benchmark / common Clash/Mihomo fake-IP TUN range)
+  const m = /^198\.(18|19)\.\d{1,3}\.\d{1,3}$/.exec(clean);
+  if (m) return true;
+  return false;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -141,7 +356,9 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`DNS timeout after ${timeoutMs}ms (${label})`)), timeoutMs);
+        timer = setTimeout(() => {
+          reject(makeDnsCodedError('ETIMEOUT', `DNS timeout after ${timeoutMs}ms (${label})`));
+        }, timeoutMs);
       })
     ]);
   } finally {
@@ -149,14 +366,22 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
-async function safeResolveTxt(resolver: DnsResolver, host: string, timeoutMs: number): Promise<string[]> {
+async function safeResolveTxt(
+  resolver: DnsResolver,
+  host: string,
+  timeoutMs: number
+): Promise<{ records: string[]; resolutionStatus: DnsResolutionStatus; lookupError: DnsLookupError | null }> {
   try {
     const chunks = await withTimeout(resolver.resolveTxt(host), timeoutMs, `TXT ${host}`);
-    return chunks.map((parts) => parts.join(''));
+    return {
+      records: chunks.map((parts) => parts.join('')),
+      resolutionStatus: 'ok',
+      lookupError: null
+    };
   } catch (err: unknown) {
-    const code = (err as { code?: string })?.code;
-    if (code === 'ENODATA' || code === 'ENOTFOUND' || code === 'NXDOMAIN') {
-      return [];
+    const info = classifyDnsError(err);
+    if (info.isAbsent) {
+      return { records: [], resolutionStatus: info.resolutionStatus, lookupError: null };
     }
     throw err;
   }
@@ -178,11 +403,18 @@ export async function auditSpf(
   let lookupCount = 0;
 
   let rootTxt: string[] = [];
+  let rootResolutionStatus: DnsResolutionStatus = 'ok';
   try {
-    rootTxt = await safeResolveTxt(resolver, normalized, timeoutMs);
+    const res = await safeResolveTxt(resolver, normalized, timeoutMs);
+    rootTxt = res.records;
+    rootResolutionStatus = res.resolutionStatus;
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    findings.push({ code: 'SPF_DNS_ERROR', severity: 'error', message: `Failed to query SPF TXT for ${normalized}: ${msg}` });
+    const info = classifyDnsError(err);
+    findings.push({
+      code: 'SPF_DNS_ERROR',
+      severity: 'error',
+      message: `DNS resolver error querying SPF TXT for ${normalized} (${info.error.code}): ${info.error.message}`
+    });
     return {
       present: false,
       record: null,
@@ -190,6 +422,8 @@ export async function auditSpf(
       lookupCount: 0,
       maxLookups: 10,
       status: 'error',
+      resolutionStatus: 'resolver_error',
+      lookupError: info.error,
       allQualifier: null,
       loops,
       tree: null,
@@ -199,7 +433,15 @@ export async function auditSpf(
 
   const spfRecords = rootTxt.filter((r) => /^v=spf1(\s|$)/i.test(r.trim()));
   if (spfRecords.length === 0) {
-    findings.push({ code: 'SPF_MISSING', severity: 'error', message: `No SPF (v=spf1) TXT record found for ${normalized}` });
+    const missingStatus: DnsResolutionStatus = rootResolutionStatus === 'nxdomain' ? 'nxdomain' : 'missing';
+    findings.push({
+      code: 'SPF_MISSING',
+      severity: 'error',
+      message:
+        missingStatus === 'nxdomain'
+          ? `Domain ${normalized} returned NXDOMAIN/ENOTFOUND when querying SPF`
+          : `No SPF (v=spf1) TXT record found for ${normalized}`
+    });
     return {
       present: false,
       record: null,
@@ -207,6 +449,8 @@ export async function auditSpf(
       lookupCount: 0,
       maxLookups: 10,
       status: 'error',
+      resolutionStatus: missingStatus,
+      lookupError: null,
       allQualifier: null,
       loops,
       tree: null,
@@ -256,8 +500,8 @@ export async function auditSpf(
     let record = knownRecord ?? null;
     if (record === null) {
       try {
-        const txts = await safeResolveTxt(resolver, normTarget, timeoutMs);
-        const matches = txts.filter((r) => /^v=spf1(\s|$)/i.test(r.trim()));
+        const res = await safeResolveTxt(resolver, normTarget, timeoutMs);
+        const matches = res.records.filter((r) => /^v=spf1(\s|$)/i.test(r.trim()));
         if (matches.length > 1) {
           findings.push({
             code: 'SPF_CHILD_MULTIPLE',
@@ -385,6 +629,8 @@ export async function auditSpf(
     lookupCount,
     maxLookups: 10,
     status,
+    resolutionStatus: 'ok',
+    lookupError: null,
     allQualifier,
     loops,
     tree,
@@ -402,11 +648,18 @@ export async function auditDmarc(
   const findings: AuditFinding[] = [];
 
   let txts: string[] = [];
+  let dmarcResolutionStatus: DnsResolutionStatus = 'ok';
   try {
-    txts = await safeResolveTxt(resolver, host, timeoutMs);
+    const res = await safeResolveTxt(resolver, host, timeoutMs);
+    txts = res.records;
+    dmarcResolutionStatus = res.resolutionStatus;
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    findings.push({ code: 'DMARC_DNS_ERROR', severity: 'error', message: `Failed to query DMARC TXT for ${host}: ${msg}` });
+    const info = classifyDnsError(err);
+    findings.push({
+      code: 'DMARC_DNS_ERROR',
+      severity: 'error',
+      message: `DNS resolver error querying DMARC TXT for ${host} (${info.error.code}): ${info.error.message}`
+    });
     return {
       present: false,
       record: null,
@@ -419,13 +672,23 @@ export async function auditDmarc(
       rua: [],
       ruf: [],
       status: 'error',
+      resolutionStatus: 'resolver_error',
+      lookupError: info.error,
       findings
     };
   }
 
   const dmarcRecords = txts.filter((r) => /^v=DMARC1(\s*;|$)/i.test(r.trim()));
   if (dmarcRecords.length === 0) {
-    findings.push({ code: 'DMARC_MISSING', severity: 'error', message: `No DMARC record (v=DMARC1) found at ${host}` });
+    const missingStatus: DnsResolutionStatus = dmarcResolutionStatus === 'nxdomain' ? 'nxdomain' : 'missing';
+    findings.push({
+      code: 'DMARC_MISSING',
+      severity: 'error',
+      message:
+        missingStatus === 'nxdomain'
+          ? `DMARC host ${host} returned NXDOMAIN/ENOTFOUND`
+          : `No DMARC record (v=DMARC1) found at ${host}`
+    });
     return {
       present: false,
       record: null,
@@ -438,6 +701,8 @@ export async function auditDmarc(
       rua: [],
       ruf: [],
       status: 'error',
+      resolutionStatus: missingStatus,
+      lookupError: null,
       findings
     };
   }
@@ -536,6 +801,8 @@ export async function auditDmarc(
     rua,
     ruf,
     status,
+    resolutionStatus: 'ok',
+    lookupError: null,
     findings
   };
 }
@@ -578,10 +845,15 @@ export async function auditDkim(
 
     let txts: string[] = [];
     try {
-      txts = await safeResolveTxt(resolver, host, timeoutMs);
+      const res = await safeResolveTxt(resolver, host, timeoutMs);
+      txts = res.records;
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      findings.push({ code: 'DKIM_DNS_ERROR', severity: 'warn', message: `Failed to query DKIM ${host}: ${msg}` });
+      const info = classifyDnsError(err);
+      findings.push({
+        code: 'DKIM_DNS_ERROR',
+        severity: 'warn',
+        message: `DNS resolver error querying DKIM ${host} (${info.error.code}): ${info.error.message}`
+      });
       results.push({
         selector,
         host,
@@ -669,40 +941,156 @@ export async function auditDns(domain: string, options: DnsAuditOptions = {}): P
   const resolver = options.resolver ?? createDefaultResolver();
   const timeoutMs = options.timeoutMs ?? 5000;
   const selectors = options.selectors && options.selectors.length > 0 ? options.selectors : DEFAULT_DKIM_SELECTORS;
+  const systemLookup = options.systemLookupAddress
+    ?? ((options.resolver === undefined || options.probeSystemResolver)
+      ? (h: string) => dns.lookup(h).then((r) => r.address).catch(() => null)
+      : undefined);
 
-  const [spf, dmarc, dkim, mx, mtaStsTxts, tlsRptTxts, caaRecords] = await Promise.all([
+  const [spf, dmarc, dkim, mxRes, mtaStsRes, tlsRptRes, caaRes, lookedUpRes, systemIp] = await Promise.all([
     auditSpf(normalized, resolver, timeoutMs, options.maxSpfDepth ?? 15),
     auditDmarc(normalized, resolver, timeoutMs),
     auditDkim(normalized, selectors, resolver, timeoutMs),
-    withTimeout(resolver.resolveMx(normalized), timeoutMs, `MX ${normalized}`).catch(() => [] as MxRecord[]),
-    safeResolveTxt(resolver, `_mta-sts.${normalized}`, timeoutMs).catch(() => [] as string[]),
-    safeResolveTxt(resolver, `_smtp._tls.${normalized}`, timeoutMs).catch(() => [] as string[]),
-    withTimeout(resolver.resolveCaa(normalized), timeoutMs, `CAA ${normalized}`).catch(() => [] as CaaRecord[])
+    withTimeout(resolver.resolveMx(normalized), timeoutMs, `MX ${normalized}`)
+      .then((records) => ({
+        records,
+        resolutionStatus: (records.length > 0 ? 'ok' : 'missing') as DnsResolutionStatus,
+        error: null as DnsLookupError | null
+      }))
+      .catch((err: unknown) => {
+        const info = classifyDnsError(err);
+        if (info.isAbsent) {
+          return { records: [] as MxRecord[], resolutionStatus: info.resolutionStatus, error: null as DnsLookupError | null };
+        }
+        return { records: [] as MxRecord[], resolutionStatus: 'resolver_error' as DnsResolutionStatus, error: info.error };
+      }),
+    safeResolveTxt(resolver, `_mta-sts.${normalized}`, timeoutMs)
+      .then((r) => ({ ...r, error: null as DnsLookupError | null }))
+      .catch((err: unknown) => {
+        const info = classifyDnsError(err);
+        return { records: [] as string[], resolutionStatus: 'resolver_error' as DnsResolutionStatus, error: info.error };
+      }),
+    safeResolveTxt(resolver, `_smtp._tls.${normalized}`, timeoutMs)
+      .then((r) => ({ ...r, error: null as DnsLookupError | null }))
+      .catch((err: unknown) => {
+        const info = classifyDnsError(err);
+        return { records: [] as string[], resolutionStatus: 'resolver_error' as DnsResolutionStatus, error: info.error };
+      }),
+    withTimeout(resolver.resolveCaa(normalized), timeoutMs, `CAA ${normalized}`)
+      .then((records) => ({ records, resolutionStatus: 'ok' as DnsResolutionStatus, error: null as DnsLookupError | null }))
+      .catch((err: unknown) => {
+        const info = classifyDnsError(err);
+        if (info.isAbsent) {
+          return { records: [] as CaaRecord[], resolutionStatus: info.resolutionStatus, error: null as DnsLookupError | null };
+        }
+        return { records: [] as CaaRecord[], resolutionStatus: 'resolver_error' as DnsResolutionStatus, error: info.error };
+      }),
+    resolver.lookupAddress
+      ? resolver.lookupAddress(normalized).then(
+          (address) => ({ address, error: null as DnsLookupError | null }),
+          (err: unknown) => ({ address: null as string | null, error: classifyDnsError(err).error })
+        )
+      : Promise.resolve({ address: null as string | null, error: null as DnsLookupError | null }),
+    systemLookup ? systemLookup(normalized).catch(() => null) : Promise.resolve(null)
   ]);
 
-  const mtaStsRec = mtaStsTxts.find((t) => /^v=STSv1/i.test(t.trim())) ?? null;
+  const lookedUpIp = lookedUpRes.address;
+
+  const mtaStsRec = mtaStsRes.records.find((t) => /^v=STSv1/i.test(t.trim())) ?? null;
   const mtaStsIdMatch = mtaStsRec ? /(?:^|;\s*)id=([^;\s]+)/i.exec(mtaStsRec) : null;
   const mtaSts: MtaStsResult = {
     present: mtaStsRec !== null,
     record: mtaStsRec,
     id: mtaStsIdMatch?.[1] ?? null,
-    status: mtaStsRec ? 'ok' : 'warn'
+    status: mtaStsRec ? 'ok' : 'warn',
+    resolutionStatus: mtaStsRec ? 'ok' : mtaStsRes.error ? 'resolver_error' : mtaStsRes.resolutionStatus,
+    lookupError: mtaStsRes.error
   };
 
-  const tlsRptRec = tlsRptTxts.find((t) => /^v=TLSRPTv1/i.test(t.trim())) ?? null;
+  const tlsRptRec = tlsRptRes.records.find((t) => /^v=TLSRPTv1/i.test(t.trim())) ?? null;
   const tlsRptRuaMatch = tlsRptRec ? /(?:^|;\s*)rua=([^;]+)/i.exec(tlsRptRec) : null;
   const tlsRpt: TlsRptResult = {
     present: tlsRptRec !== null,
     record: tlsRptRec,
     rua: tlsRptRuaMatch?.[1] ? tlsRptRuaMatch[1].split(',').map((s) => s.trim()).filter(Boolean) : [],
-    status: tlsRptRec ? 'ok' : 'warn'
+    status: tlsRptRec ? 'ok' : 'warn',
+    resolutionStatus: tlsRptRec ? 'ok' : tlsRptRes.error ? 'resolver_error' : tlsRptRes.resolutionStatus,
+    lookupError: tlsRptRes.error
   };
 
   const caa: CaaAuditResult = {
-    present: caaRecords.length > 0,
-    records: caaRecords,
-    status: caaRecords.length > 0 ? 'ok' : 'warn'
+    present: caaRes.records.length > 0,
+    records: caaRes.records,
+    status: caaRes.records.length > 0 ? 'ok' : 'warn',
+    resolutionStatus: caaRes.records.length > 0 ? 'ok' : caaRes.error ? 'resolver_error' : caaRes.resolutionStatus,
+    lookupError: caaRes.error
   };
+
+  const resolverAnomalies: string[] = [];
+  const resolverHijackedIp = isFakeOrLoopbackResolvedIp(lookedUpIp) ? lookedUpIp : null;
+  const systemHijackedIp = isFakeOrLoopbackResolvedIp(systemIp) ? systemIp : null;
+
+  if (resolverHijackedIp) {
+    resolverAnomalies.push(
+      `System resolver mapped ${normalized} to ${resolverHijackedIp} (fake-IP / loopback proxy range); TXT lookups may be intercepted — retry with --doh`
+    );
+  } else if (systemHijackedIp && options.probeSystemResolver) {
+    if (Boolean(spf.lookupError && dmarc.lookupError) || lookedUpRes.error) {
+      const errDetail = lookedUpRes.error?.message ?? spf.lookupError?.message ?? 'DoH resolver failed';
+      resolverAnomalies.push(
+        `System stub DNS mapped ${normalized} to ${systemHijackedIp} (fake-IP / loopback proxy range), and DoH lookup failed (${errDetail})`
+      );
+    } else {
+      resolverAnomalies.push(
+        `System stub DNS mapped ${normalized} to ${systemHijackedIp} (fake-IP / loopback proxy range); DoH bypassed stub for DNS, check TLS remoteAddress for proxy path`
+      );
+    }
+  }
+
+  if (spf.lookupError && dmarc.lookupError) {
+    resolverAnomalies.push(
+      `Both SPF (${spf.lookupError.code}) and DMARC (${dmarc.lookupError.code}) failed with resolver errors — retry with --doh`
+    );
+  }
+
+  const reclassifyUntrusted = (findings: AuditFinding[]): AuditFinding[] => {
+    if (!resolverHijackedIp) return findings;
+    return findings.map((f) =>
+      f.code.endsWith('_MISSING') || f.code === 'DKIM_NONE_FOUND'
+        ? {
+            code: 'DNS_RESOLVER_UNTRUSTED',
+            severity: 'warn',
+            message: `Unconfirmed (${f.code}): system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh`
+          }
+        : f
+    );
+  };
+
+  if (resolverHijackedIp) {
+    if (!spf.present && !spf.lookupError) {
+      spf.resolutionStatus = 'untrusted';
+      spf.status = 'warn';
+      spf.findings = reclassifyUntrusted(spf.findings);
+    }
+    if (!dmarc.present && !dmarc.lookupError) {
+      dmarc.resolutionStatus = 'untrusted';
+      dmarc.status = 'warn';
+      dmarc.findings = reclassifyUntrusted(dmarc.findings);
+    }
+    if (!mtaSts.present && !mtaSts.lookupError) mtaSts.resolutionStatus = 'untrusted';
+    if (!tlsRpt.present && !tlsRpt.lookupError) tlsRpt.resolutionStatus = 'untrusted';
+    if (!caa.present && !caa.lookupError) caa.resolutionStatus = 'untrusted';
+  }
+
+  const mx = mxRes.records;
+  const mxAudit: MxAuditResult = {
+    present: mx.length > 0,
+    resolutionStatus: mx.length > 0 ? 'ok' : mxRes.error ? 'resolver_error' : mxRes.resolutionStatus,
+    lookupError: mxRes.error
+  };
+
+  if (resolverHijackedIp && !mxAudit.present && !mxAudit.lookupError) {
+    mxAudit.resolutionStatus = 'untrusted';
+  }
 
   const allFindings: AuditFinding[] = [
     ...spf.findings,
@@ -710,22 +1098,70 @@ export async function auditDns(domain: string, options: DnsAuditOptions = {}): P
     ...dkim.flatMap((d) => d.findings)
   ];
 
-  const activeDkim = dkim.filter((d) => d.present && !d.revoked);
-  if (activeDkim.length === 0) {
+  if (mxAudit.lookupError) {
     allFindings.push({
-      code: 'DKIM_NONE_FOUND',
+      code: 'MX_DNS_ERROR',
       severity: 'warn',
-      message: `No active DKIM keys found for probed selectors (${selectors.join(', ')})`
+      message: `DNS resolver error querying MX for ${normalized} (${mxAudit.lookupError.code}): ${mxAudit.lookupError.message}`
+    });
+  } else if (mxAudit.resolutionStatus === 'untrusted' && resolverHijackedIp) {
+    allFindings.push({
+      code: 'DNS_RESOLVER_UNTRUSTED',
+      severity: 'warn',
+      message: `Unconfirmed MX: system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh`
     });
   }
+
+  for (const anomaly of resolverAnomalies) {
+    allFindings.push({
+      code: 'DNS_RESOLVER_ANOMALY',
+      severity: 'warn',
+      message: anomaly
+    });
+  }
+
+  const activeDkim = dkim.filter((d) => d.present && !d.revoked);
+  if (activeDkim.length === 0) {
+    allFindings.push(
+      resolverHijackedIp
+        ? {
+            code: 'DNS_RESOLVER_UNTRUSTED',
+            severity: 'warn',
+            message: `Unconfirmed DKIM: system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh`
+          }
+        : {
+            code: 'DKIM_NONE_FOUND',
+            severity: 'warn',
+            message: `No active DKIM keys found for probed selectors (${selectors.join(', ')})`
+          }
+    );
+  }
   if (!mtaSts.present) {
-    allFindings.push({ code: 'MTA_STS_MISSING', severity: 'warn', message: `No MTA-STS record found at _mta-sts.${normalized}` });
+    allFindings.push(
+      mtaSts.lookupError
+        ? { code: 'MTA_STS_DNS_ERROR', severity: 'warn', message: `DNS resolver error querying _mta-sts.${normalized} (${mtaSts.lookupError.code}): ${mtaSts.lookupError.message}` }
+        : resolverHijackedIp
+          ? { code: 'DNS_RESOLVER_UNTRUSTED', severity: 'warn', message: `Unconfirmed MTA-STS: system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh` }
+          : { code: 'MTA_STS_MISSING', severity: 'warn', message: `No MTA-STS record found at _mta-sts.${normalized}` }
+    );
   }
   if (!tlsRpt.present) {
-    allFindings.push({ code: 'TLS_RPT_MISSING', severity: 'warn', message: `No TLS-RPT record found at _smtp._tls.${normalized}` });
+    allFindings.push(
+      tlsRpt.lookupError
+        ? { code: 'TLS_RPT_DNS_ERROR', severity: 'warn', message: `DNS resolver error querying _smtp._tls.${normalized} (${tlsRpt.lookupError.code}): ${tlsRpt.lookupError.message}` }
+        : resolverHijackedIp
+          ? { code: 'DNS_RESOLVER_UNTRUSTED', severity: 'warn', message: `Unconfirmed TLS-RPT: system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh` }
+          : { code: 'TLS_RPT_MISSING', severity: 'warn', message: `No TLS-RPT record found at _smtp._tls.${normalized}` }
+    );
   }
   if (!caa.present) {
-    allFindings.push({ code: 'CAA_MISSING', severity: 'warn', message: `No CAA records found for ${normalized}` });
+    allFindings.push(
+      caa.lookupError
+        ? { code: 'CAA_DNS_ERROR', severity: 'warn', message: `DNS resolver error querying CAA for ${normalized} (${caa.lookupError.code}): ${caa.lookupError.message}` }
+        : resolverHijackedIp
+          ? { code: 'DNS_RESOLVER_UNTRUSTED', severity: 'warn', message: `Unconfirmed CAA: system DNS mapped ${normalized} to ${resolverHijackedIp}; retry with --doh` }
+          : { code: 'CAA_MISSING', severity: 'warn', message: `No CAA records found for ${normalized}` }
+    );
   }
 
   let score = 100;
@@ -741,6 +1177,7 @@ export async function auditDns(domain: string, options: DnsAuditOptions = {}): P
     domain: normalized,
     auditedAt: new Date().toISOString(),
     mx: sortedMx,
+    mxAudit,
     spf,
     dmarc,
     dkim,
@@ -748,6 +1185,7 @@ export async function auditDns(domain: string, options: DnsAuditOptions = {}): P
     tlsRpt,
     caa,
     score,
+    resolverAnomalies,
     findings: allFindings
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "dmarczero",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency Node.js DNS / DMARC / TLS anti-drift guard and streaming RUA aggregate analyzer (strictly rejects RUF forensic reports)",
   "type": "module",
   "engines": {
@@ -19,6 +19,7 @@
   },
   "files": [
     "dist",
+    "examples",
     "LICENSE",
     "README.md"
   ],

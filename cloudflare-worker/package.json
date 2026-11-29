@@ -1,6 +1,6 @@
 {
   "name": "dmarczero-cloudflare-worker",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Self-hosted Cloudflare Email Worker, SQLite Durable Object store, and Cron DNS/TLS drift sentinel for DMARCZero (RUA aggregate analyzer; strictly rejects RUF)",
   "type": "module",
   "engines": {

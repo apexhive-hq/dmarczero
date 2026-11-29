@@ -258,6 +258,7 @@ describe('rua-parser: streaming RUA XML / .gz / .zip, RUF rejection & OOM guard'
     assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
     assert.ok(!html.includes('innerHTML'));
     assert.ok(!html.includes('https://cdn'));
+    assert.ok(html.includes("frame-ancestors 'none'"));
   });
 
   it('streams chunked <record id="1"> elements with attributes incrementally', async () => {

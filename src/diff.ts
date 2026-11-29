@@ -6,6 +6,7 @@ export interface DomainSnapshot {
   schemaVersion: 1;
   domain: string;
   capturedAt: string;
+  trustedResolver?: boolean;
   dns: {
     mx: Array<{ priority: number; exchange: string }>;
     spfRecord: string | null;
@@ -45,10 +46,19 @@ export interface DriftReport {
 }
 
 export function createSnapshot(dnsReport: DnsAuditReport, tlsResult: TlsAuditResult | null = null): DomainSnapshot {
+  const trustedResolver =
+    !dnsReport.findings.some(
+      (f) => f.code === 'DNS_RESOLVER_UNTRUSTED' || f.code === 'TLS_PROXY_PATH_WARNING'
+    ) &&
+    !Boolean(dnsReport.spf.lookupError && dnsReport.dmarc.lookupError) &&
+    !dnsReport.resolverAnomalies.some((a) => !a.includes('DoH bypassed stub')) &&
+    tlsResult?.status !== 'proxy_unverified';
+
   return {
     schemaVersion: 1,
     domain: dnsReport.domain,
     capturedAt: new Date().toISOString(),
+    trustedResolver,
     dns: {
       mx: [...dnsReport.mx]
         .map((m) => ({ priority: m.priority, exchange: m.exchange.toLowerCase() }))
@@ -100,7 +110,24 @@ export async function loadSnapshot(filePath: string): Promise<DomainSnapshot> {
   return parsed;
 }
 
-export function diffSnapshots(baseline: DomainSnapshot, current: DomainSnapshot): DriftReport {
+export interface DiffOptions {
+  force?: boolean;
+}
+
+export function isBaselineSnapshotTrusted(snapshot: DomainSnapshot): boolean {
+  return snapshot.trustedResolver === true;
+}
+
+export function diffSnapshots(baseline: DomainSnapshot, current: DomainSnapshot, options: DiffOptions = {}): DriftReport {
+  if (!isBaselineSnapshotTrusted(baseline) && !options.force) {
+    const reason =
+      baseline.trustedResolver === false
+        ? 'was recorded with an untrusted resolver/proxy path'
+        : 'is a legacy snapshot missing trustedResolver verification';
+    throw new Error(
+      `Baseline snapshot for ${baseline.domain} ${reason}; re-create baseline with --doh or pass --force`
+    );
+  }
   const changes: DriftChange[] = [];
 
   // SPF drift

@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { auditDns, auditSpf, auditDmarc, auditDkim } from '../dist/index.js';
+import { auditDns, auditSpf, auditDmarc, auditDkim, createDohResolver } from '../dist/index.js';
 
 function makeMockResolver(records) {
   return {
@@ -188,5 +188,151 @@ describe('dns-audit: DMARC, DKIM, MTA-STS, TLS-RPT, CAA', () => {
     assert.equal(report.mtaSts.present, true);
     assert.equal(report.tlsRpt.present, true);
     assert.equal(report.caa.present, true);
+  });
+
+  it('distinguishes resolver errors (ETIMEOUT/ESERVFAIL) & fake-IP anomalies from confirmed missing (ENODATA/NXDOMAIN)', async () => {
+    const errTimeout = Object.assign(new Error('queryTxt ETIMEOUT'), { code: 'ETIMEOUT' });
+    const errServfail = Object.assign(new Error('queryTxt ESERVFAIL'), { code: 'ESERVFAIL' });
+    const errNxdomain = Object.assign(new Error('queryTxt NXDOMAIN'), { code: 'NXDOMAIN' });
+    const errNodata = Object.assign(new Error('queryTxt ENODATA'), { code: 'ENODATA' });
+
+    const errorResolver = {
+      async resolveTxt(h) {
+        if (h.startsWith('_dmarc.')) throw errServfail;
+        throw errTimeout;
+      },
+      async resolveMx() {
+        throw errTimeout;
+      },
+      async resolveCaa() {
+        throw errServfail;
+      },
+      async lookupAddress() {
+        return '198.18.0.42';
+      }
+    };
+
+    const errReport = await auditDns('broken.example', { selectors: ['google'], resolver: errorResolver });
+    assert.equal(errReport.spf.present, false);
+    assert.equal(errReport.spf.resolutionStatus, 'resolver_error');
+    assert.equal(errReport.spf.lookupError?.code, 'ETIMEOUT');
+    assert.equal(errReport.dmarc.resolutionStatus, 'resolver_error');
+    assert.equal(errReport.dmarc.lookupError?.code, 'ESERVFAIL');
+    assert.equal(errReport.mtaSts.resolutionStatus, 'resolver_error');
+    assert.equal(errReport.mxAudit.resolutionStatus, 'resolver_error');
+    assert.equal(errReport.mxAudit.lookupError?.code, 'ETIMEOUT');
+    assert.ok(errReport.findings.some((f) => f.code === 'SPF_DNS_ERROR'));
+    assert.ok(errReport.findings.some((f) => f.code === 'DMARC_DNS_ERROR'));
+    assert.ok(errReport.findings.some((f) => f.code === 'MX_DNS_ERROR'));
+    assert.ok(errReport.findings.some((f) => f.code === 'MTA_STS_DNS_ERROR'));
+    assert.ok(errReport.findings.some((f) => f.code === 'DNS_RESOLVER_ANOMALY'));
+    assert.ok(errReport.resolverAnomalies.some((a) => a.includes('--doh')));
+
+    // Fake-IP ENODATA must reclassify *_MISSING / DKIM_NONE_FOUND as DNS_RESOLVER_UNTRUSTED (not confirmed missing -20 pts)
+    const fakeIpResolver = {
+      async resolveTxt() { throw errNodata; },
+      async resolveMx() { return []; },
+      async resolveCaa() { return []; },
+      async lookupAddress() { return '198.18.0.1'; }
+    };
+    const fakeIpReport = await auditDns('hijacked.example', { selectors: ['google'], resolver: fakeIpResolver });
+    assert.equal(fakeIpReport.spf.resolutionStatus, 'untrusted');
+    assert.equal(fakeIpReport.spf.status, 'warn');
+    assert.equal(fakeIpReport.dmarc.resolutionStatus, 'untrusted');
+    assert.equal(fakeIpReport.dmarc.status, 'warn');
+    assert.equal(fakeIpReport.mxAudit.resolutionStatus, 'untrusted');
+    assert.ok(!fakeIpReport.findings.some((f) => f.code === 'SPF_MISSING' || f.code === 'DMARC_MISSING' || f.code === 'DKIM_NONE_FOUND'));
+    assert.ok(fakeIpReport.findings.some((f) => f.code === 'DNS_RESOLVER_UNTRUSTED'));
+    assert.ok(!fakeIpReport.findings.some((f) => f.severity === 'error'));
+    assert.ok(fakeIpReport.score > 25);
+
+    const missingResolver = {
+      async resolveTxt(h) {
+        if (h === 'missing.example') throw errNodata;
+        throw errNxdomain;
+      },
+      async resolveMx() {
+        return [];
+      },
+      async resolveCaa() {
+        return [];
+      }
+    };
+    const missReport = await auditDns('missing.example', { selectors: ['google'], resolver: missingResolver });
+    assert.equal(missReport.spf.resolutionStatus, 'missing');
+    assert.equal(missReport.spf.lookupError, null);
+    assert.equal(missReport.dmarc.resolutionStatus, 'nxdomain');
+    assert.equal(missReport.dmarc.lookupError, null);
+    assert.ok(missReport.findings.some((f) => f.code === 'SPF_MISSING'));
+    assert.ok(missReport.findings.some((f) => f.code === 'DMARC_MISSING'));
+  });
+
+  it('supports zero-dependency DNS-over-HTTPS (DoH) resolver via built-in fetch', async () => {
+    const strongPub = generateRsaSpkiBase64(2048);
+    const mockFetch = async (url) => {
+      const u = new URL(String(url));
+      const name = u.searchParams.get('name');
+      const type = u.searchParams.get('type');
+      if (type === 'TXT' && name === 'doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 16, data: '"v=spf1 ip4:203.0.113.10 -all"' }] });
+      }
+      if (type === 'TXT' && name === '_dmarc.doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 16, data: '"v=DMARC1; p=reject; rua=mailto:dmarc@doh.example"' }] });
+      }
+      if (type === 'TXT' && name === 'google._domainkey.doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 16, data: `"v=DKIM1; k=rsa; p=" "${strongPub}"` }] });
+      }
+      if (type === 'TXT' && name === '_mta-sts.doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 16, data: '"v=STSv1; id=20261128"' }] });
+      }
+      if (type === 'TXT' && name === '_smtp._tls.doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 16, data: '"v=TLSRPTv1; rua=mailto:tls@doh.example"' }] });
+      }
+      if (type === 'MX' && name === 'doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 15, data: '10 mx1.doh.example.' }] });
+      }
+      if (type === 'CAA' && name === 'doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 257, data: '0 issue "letsencrypt.org"' }] });
+      }
+      if (type === 'A' && name === 'doh.example') {
+        return Response.json({ Status: 0, Answer: [{ type: 1, data: '203.0.113.55' }] });
+      }
+      if (name === 'nx.example') {
+        return Response.json({ Status: 3 });
+      }
+      return Response.json({ Status: 0, Answer: [] });
+    };
+
+    const dohResolver = createDohResolver({ fetchFn: mockFetch });
+    const report = await auditDns('doh.example', {
+      selectors: ['google'],
+      resolver: dohResolver,
+      probeSystemResolver: true,
+      systemLookupAddress: async () => '198.18.0.1'
+    });
+    assert.equal(report.score, 93);
+    assert.equal(report.spf.present, true);
+    assert.equal(report.dmarc.policy, 'reject');
+    assert.equal(report.dkim[0]?.keyBits, 2048);
+    assert.equal(report.mx[0]?.exchange, 'mx1.doh.example');
+    assert.equal(report.caa.records[0]?.issue, 'letsencrypt.org');
+    assert.equal(await dohResolver.lookupAddress('doh.example'), '203.0.113.55');
+    assert.ok(report.resolverAnomalies.some((a) => a.includes('198.18.0.1')));
+
+    await assert.rejects(() => dohResolver.resolveTxt('nx.example'), (err) => err.code === 'NXDOMAIN');
+
+    // Failing DoH lookupAddress throws cleanly instead of returning null, and auditDns does NOT emit misleading "DoH bypassed stub"
+    const failingDoh = createDohResolver({
+      fetchFn: async () => new Response('fail', { status: 503 })
+    });
+    await assert.rejects(() => failingDoh.lookupAddress('broken.example'), { code: 'EDOH_HTTP' });
+    const failedDohReport = await auditDns('broken.example', {
+      selectors: ['google'],
+      resolver: failingDoh,
+      probeSystemResolver: true,
+      systemLookupAddress: async () => '198.18.0.1'
+    });
+    assert.ok(!failedDohReport.resolverAnomalies.some((a) => a.includes('DoH bypassed stub')));
+    assert.ok(failedDohReport.resolverAnomalies.some((a) => a.includes('DoH lookup failed')));
   });
 });

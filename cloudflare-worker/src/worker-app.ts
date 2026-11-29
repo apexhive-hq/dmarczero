@@ -12,7 +12,7 @@ import {
   type DohDnsSnapshot
 } from './cron-monitor.js';
 
-export const WORKER_VERSION = '1.0.0';
+export const WORKER_VERSION = '1.0.1';
 export const MAX_RATE_LIMIT_ROWS = 10_000;
 export const MAX_RUA_REPORT_ROWS = 10_000;
 const SESSION_COOKIE_NAME = 'dmarczero_session';
@@ -833,7 +833,7 @@ export function renderDashboardHtml(): string {
         return [
           '<!DOCTYPE html>',
           '<html lang="en"><head><meta charset="utf-8" />',
-          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';" />',
+          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; frame-ancestors \'none\'; object-src \'none\'; form-action \'none\';" />',
           '<title>' + escapeHtmlText(title) + '</title>',
           '<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:28px;margin:0}h1{margin:0 0 8px}table{width:100%;border-collapse:collapse;margin:12px 0 24px}th,td{text-align:left;padding:8px;border-bottom:1px solid #334155}footer{margin-top:24px;color:#94a3b8;font-size:0.85rem}</style>',
           '</head><body>',

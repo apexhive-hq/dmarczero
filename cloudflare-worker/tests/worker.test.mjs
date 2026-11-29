@@ -795,6 +795,7 @@ describe('cloudflare-worker: Fail-Closed Admin Auth, Rate Limit, Session Revocat
     assert.ok(!/0x[0-9a-fA-F]{40}/.test(html));
     assert.ok(html.includes('textContent'));
     assert.ok(html.includes('Export White-Label HTML Report'));
+    assert.ok(html.includes("frame-ancestors 'none'"));
   });
 
   it('boots real wrangler dev --local and verifies /api/health, fail-closed auth & protected /api/summary', async () => {
@@ -835,7 +836,7 @@ describe('cloudflare-worker: Fail-Closed Admin Auth, Rate Limit, Session Revocat
 
       const healthResp = await fetch(`${baseUrl}/api/health`);
       const health = await healthResp.json();
-      assert.deepEqual(health, { ok: true, service: 'dmarczero-worker', version: '1.0.0' });
+      assert.deepEqual(health, { ok: true, service: 'dmarczero-worker', version: '1.0.1' });
       assert.equal(healthResp.headers.get('x-frame-options'), 'DENY');
 
       const unauthedSummary = await fetch(`${baseUrl}/api/summary`);

@@ -44,19 +44,22 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm run build
 
 # 1. Audit DNS (SPF 10-lookup recursion, DMARC, DKIM, MTA-STS, TLS-RPT, CAA) & TLS cert trust/expiry
-node dist/cli.js check example.com --selectors google,selector1,default
+node dist/cli.js check example.com --selectors google,selector1,default --fail-on-error
 
-# 2. Save baseline snapshot for anti-drift CI guard
-node dist/cli.js snapshot example.com --out dmarczero.snapshot.json
+# Optional: query DNS-over-HTTPS (DoH) directly for DNS + TLS when behind proxied / fake-IP system DNS
+node dist/cli.js check example.com --selectors google,selector1,default --doh
 
-# 3. Detect accidental DNS/TLS drift in CI (exits non-zero on drift)
-node dist/cli.js diff example.com --snapshot dmarczero.snapshot.json --fail-on-drift
+# 2. Save baseline snapshot for anti-drift CI guard (use --doh behind proxy/fake-IP DNS; --force overrides untrusted guard)
+node dist/cli.js snapshot example.com --out dmarczero.snapshot.json --doh
+
+# 3. Detect accidental DNS/TLS drift in CI (exits 1 on drift, exits 2 on untrusted/legacy baseline unless --force)
+node dist/cli.js diff example.com --snapshot dmarczero.snapshot.json --doh --fail-on-drift
 
 # 4. Stream-parse DMARC RUA aggregate reports (.xml, .xml.gz, .zip — strictly rejects RUF PII reports)
-node dist/cli.js parse-rua ./rua-reports/ --json
+node dist/cli.js parse-rua ./examples/sample-rua.xml --json
 
 # 5. Generate standalone zero-CDN XSS-safe HTML security report (supports white-label title/footer)
-node dist/cli.js report ./rua-reports/ --out dmarc-report.html --title "Client DMARC Report" --footer "SecOps Team"
+node dist/cli.js report ./examples/sample-rua.xml --out dmarc-report.html --title "Client DMARC Report" --footer "SecOps Team"
 ```
 
 ## BYO Cloudflare Worker Deployment (Self-Hosted)
@@ -88,7 +91,7 @@ pnpm exec wrangler deploy
 - **Zero Telemetry**: Never phones home or sends domain/report data to external servers.
 - **Offline Mail-Provider Attribution**: Attributes sending IPs across Google Workspace, Microsoft 365, SendGrid, Amazon SES, Mailgun, Postmark, and Cloudflare Email completely offline with zero external lookups.
 - **TLS Trust Verification**: Inspects certificate metadata while verifying `socket.authorized` and `authorizationError`; untrusted, self-signed, or hostname-mismatched certificates never receive an `'ok'` status.
-- **XSS-Free Rendering & White-Label Export**: HTML reports and the Worker dashboard use zero CDNs and safe text-escaped rendering (zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `document.write`), plus strict CSP (`frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **XSS-Free Rendering & White-Label Export**: Static HTML reports (`dmarczero report` / Blob export) use zero CDNs, text-escaped rendering (zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `document.write`), and `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none';`), while Worker HTTP responses enforce strict HTTP security headers (`Content-Security-Policy` with `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`) since browsers ignore `frame-ancestors` in `<meta>` tags.
 - **SSRF-Protected Webhooks & Domain Validation**: Outbound alerts require HTTPS, allowlisted hosts (`discord.com`, `discordapp.com`, `api.telegram.org` with `TELEGRAM_CHAT_ID`, `hooks.slack.com`), private/loopback/IPv4/IPv6 blocking, `AbortSignal.timeout(...)`, and `redirect: 'manual'`. `MONITORED_DOMAINS` is validated as strict FQDNs.
 
 ## License

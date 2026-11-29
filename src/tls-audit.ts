@@ -1,7 +1,8 @@
 import tls from 'node:tls';
 import net from 'node:net';
+import { isFakeOrLoopbackResolvedIp } from './dns-audit.js';
 
-export type TlsStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'error';
+export type TlsStatus = 'ok' | 'warning' | 'critical' | 'expired' | 'error' | 'proxy_unverified';
 
 export interface TlsIssuerLink {
   subject: string;
@@ -14,6 +15,7 @@ export interface TlsAuditResult {
   host: string;
   port: number;
   servername: string;
+  remoteAddress: string | null;
   checkedAt: string;
   reachable: boolean;
   authorized: boolean;
@@ -34,6 +36,7 @@ export interface TlsAuditResult {
 export interface TlsAuditOptions {
   port?: number;
   servername?: string;
+  connectHost?: string;
   timeoutMs?: number;
   startTls?: boolean;
   now?: Date;
@@ -133,6 +136,7 @@ async function openStartTlsSocket(host: string, port: number, timeoutMs: number)
 
 export async function auditTls(host: string, options: TlsAuditOptions = {}): Promise<TlsAuditResult> {
   const port = options.port ?? 443;
+  const connectHost = options.connectHost ?? host;
   const servername = options.servername ?? (net.isIP(host) ? '' : host);
   const timeoutMs = options.timeoutMs ?? 8000;
   const useStartTls = options.startTls ?? port === 587;
@@ -142,7 +146,7 @@ export async function auditTls(host: string, options: TlsAuditOptions = {}): Pro
   let underlyingSocket: net.Socket | undefined;
   try {
     if (useStartTls) {
-      underlyingSocket = await openStartTlsSocket(host, port, timeoutMs);
+      underlyingSocket = await openStartTlsSocket(connectHost, port, timeoutMs);
     }
 
     const result = await new Promise<TlsAuditResult>((resolve, reject) => {
@@ -153,7 +157,7 @@ export async function auditTls(host: string, options: TlsAuditOptions = {}): Pro
       if (underlyingSocket) {
         connectOpts.socket = underlyingSocket;
       } else {
-        connectOpts.host = host;
+        connectOpts.host = connectHost;
         connectOpts.port = port;
       }
       if (servername) {
@@ -177,18 +181,26 @@ export async function auditTls(host: string, options: TlsAuditOptions = {}): Pro
           const msRemaining = validToDate.getTime() - now.getTime();
           const daysRemaining = Math.floor(msRemaining / (1000 * 60 * 60 * 24));
           const authorized = Boolean(socket.authorized);
+          const remoteAddress = socket.remoteAddress ?? null;
+          const isIntentionalLoopback =
+            host.toLowerCase() === 'localhost' ||
+            host.startsWith('127.') ||
+            host === '::1';
+          const proxiedViaFakeIp = !isIntentionalLoopback && isFakeOrLoopbackResolvedIp(remoteAddress);
           const authorizationError = socket.authorizationError
             ? String(socket.authorizationError)
             : authorized
               ? null
               : 'Certificate verification failed';
-          const status = classifyTlsStatus(daysRemaining, authorized);
+          const baseStatus = classifyTlsStatus(daysRemaining, authorized);
+          const status: TlsStatus = proxiedViaFakeIp && baseStatus === 'ok' ? 'proxy_unverified' : baseStatus;
           const chain = extractChain(peer);
 
           const out: TlsAuditResult = {
             host,
             port,
             servername: servername || host,
+            remoteAddress,
             checkedAt,
             reachable: true,
             authorized,
@@ -234,6 +246,7 @@ export async function auditTls(host: string, options: TlsAuditOptions = {}): Pro
       host,
       port,
       servername: servername || host,
+      remoteAddress: null,
       checkedAt,
       reachable: false,
       authorized: false,
