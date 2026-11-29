@@ -836,7 +836,7 @@ describe('cloudflare-worker: Fail-Closed Admin Auth, Rate Limit, Session Revocat
 
       const healthResp = await fetch(`${baseUrl}/api/health`);
       const health = await healthResp.json();
-      assert.deepEqual(health, { ok: true, service: 'dmarczero-worker', version: '1.0.1' });
+      assert.deepEqual(health, { ok: true, service: 'dmarczero-worker', version: '1.0.2' });
       assert.equal(healthResp.headers.get('x-frame-options'), 'DENY');
 
       const unauthedSummary = await fetch(`${baseUrl}/api/summary`);

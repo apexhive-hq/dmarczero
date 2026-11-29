@@ -12,7 +12,7 @@ import {
   type DohDnsSnapshot
 } from './cron-monitor.js';
 
-export const WORKER_VERSION = '1.0.1';
+export const WORKER_VERSION = '1.0.2';
 export const MAX_RATE_LIMIT_ROWS = 10_000;
 export const MAX_RUA_REPORT_ROWS = 10_000;
 const SESSION_COOKIE_NAME = 'dmarczero_session';

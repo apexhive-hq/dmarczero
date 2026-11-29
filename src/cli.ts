@@ -71,16 +71,19 @@ function parseFlags(args: string[]): { positional: string[]; flags: Map<string, 
   return { positional, flags };
 }
 
+export const CLI_VERSION = '1.0.2';
+
 function printHelp(out: (line: string) => void): void {
   out([
-    'DMARCZero v1.0.1 — DNS / DMARC / TLS Anti-Drift Guard & RUA Aggregate Analyzer (MIT)',
+    `DMARCZero v${CLI_VERSION} — DNS / DMARC / TLS Anti-Drift Guard & RUA Aggregate Analyzer (MIT)`,
     '',
-    'Usage:',
-    '  dmarczero check <domain> [--selectors s1,s2] [--port 443] [--no-tls] [--doh [url]] [--fail-on-error] [--json]',
-    '  dmarczero snapshot <domain> [--out dmarczero.snapshot.json] [--selectors s1,s2] [--no-tls] [--doh [url]] [--force]',
-    '  dmarczero diff <domain> [--snapshot dmarczero.snapshot.json] [--fail-on-drift] [--no-tls] [--doh [url]] [--force] [--json]',
-    '  dmarczero parse-rua <file_or_dir> [--json]',
-    '  dmarczero report <file_or_dir> [--out dmarc-report.html] [--title "..."] [--footer "..."]'
+    'Usage (or run `dmarczero ...` after `npm link`):',
+    '  node dist/cli.js check <domain> [--selectors s1,s2] [--port 443] [--no-tls] [--doh [url]] [--fail-on-error] [--json]',
+    '  node dist/cli.js snapshot <domain> [--out dmarczero.snapshot.json] [--selectors s1,s2] [--no-tls] [--doh [url]] [--force]',
+    '  node dist/cli.js diff <domain> [--snapshot dmarczero.snapshot.json] [--fail-on-drift] [--no-tls] [--doh [url]] [--force] [--json]',
+    '  node dist/cli.js parse-rua <file_or_dir> [--json]',
+    '  node dist/cli.js report <file_or_dir> [--out dmarc-report.html] [--title "..."] [--footer "..."]',
+    '  node dist/cli.js --version | -v'
   ].join('\n'));
 }
 
@@ -93,6 +96,10 @@ export async function runCli(argv: string[], runtime?: Partial<CliRuntime>): Pro
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
     printHelp(stdout);
+    return 0;
+  }
+  if (cmd === '-v' || cmd === '--version' || cmd === 'version') {
+    stdout(CLI_VERSION);
     return 0;
   }
 

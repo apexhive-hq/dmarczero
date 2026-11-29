@@ -1,5 +1,7 @@
 # DMARCZero
 
+[![CI](https://github.com/apexhive-hq/dmarczero/actions/workflows/ci.yml/badge.svg)](https://github.com/apexhive-hq/dmarczero/actions/workflows/ci.yml)
+
 **Audit email authentication DNS records, catch accidental SPF/DMARC/TLS drift in CI, and stream-parse DMARC aggregate (`RUA`) reports without Elasticsearch or recurring SaaS fees.**
 
 Built with zero runtime dependencies for **Node.js >= 20.0.0** (CLI/core) and self-hosted **Cloudflare Email Workers** (`Node.js >= 22.13.0` for local Wrangler/SQLite tests), strictly rejecting `RUF` forensic reports containing email PII. Licensed under [MIT](./LICENSE).
@@ -17,7 +19,7 @@ DMARCZero runs with **zero runtime dependencies** and **zero C++ native addons**
 ```text
 +-------------------------------------------------------------------+
 |                     Local CLI / GitHub Actions                    |
-|  dmarczero check | snapshot | diff | parse-rua | report           |
+|  node dist/cli.js check | snapshot | diff | parse-rua | report    |
 |  Node.js built-ins: dns/promises, tls, zlib, crypto, test         |
 +-------------------------------------------------------------------+
                                   |
@@ -35,21 +37,27 @@ DMARCZero runs with **zero runtime dependencies** and **zero C++ native addons**
 +-------------------------------------------------------------------+
 ```
 
-## Quickstart (Local CLI)
+## Quickstart (Install from Source)
+
+> **Note:** DMARCZero is not yet published as a public npm package. Clone and build from source below (or run `npm link` after building if you want to invoke bare `dmarczero ...` commands instead of `node dist/cli.js ...`).
 
 Requires **Node.js >= 20.0.0** and **pnpm**.
 
 ```bash
+git clone https://github.com/apexhive-hq/dmarczero.git
+cd dmarczero
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm run build
 
+# Verify CLI version
+node dist/cli.js --version
+
 # 1. Audit DNS (SPF 10-lookup recursion, DMARC, DKIM, MTA-STS, TLS-RPT, CAA) & TLS cert trust/expiry
-node dist/cli.js check example.com --selectors google,selector1,default --fail-on-error
+#    Use --doh (recommended) to bypass proxied / fake-IP system DNS; omit --doh to use system DNS.
+#    Note: `example.com` is an IANA placeholder domain that intentionally triggers missing/revoked/weak demo findings (exit 1 with --fail-on-error).
+node dist/cli.js check example.com --selectors google,selector1,default --doh --fail-on-error
 
-# Optional: query DNS-over-HTTPS (DoH) directly for DNS + TLS when behind proxied / fake-IP system DNS
-node dist/cli.js check example.com --selectors google,selector1,default --doh
-
-# 2. Save baseline snapshot for anti-drift CI guard (use --doh behind proxy/fake-IP DNS; --force overrides untrusted guard)
+# 2. Save baseline snapshot for anti-drift CI guard (--doh recommended; --force overrides untrusted guard)
 node dist/cli.js snapshot example.com --out dmarczero.snapshot.json --doh
 
 # 3. Detect accidental DNS/TLS drift in CI (exits 1 on drift, exits 2 on untrusted/legacy baseline unless --force)
@@ -91,7 +99,7 @@ pnpm exec wrangler deploy
 - **Zero Telemetry**: Never phones home or sends domain/report data to external servers.
 - **Offline Mail-Provider Attribution**: Attributes sending IPs across Google Workspace, Microsoft 365, SendGrid, Amazon SES, Mailgun, Postmark, and Cloudflare Email completely offline with zero external lookups.
 - **TLS Trust Verification**: Inspects certificate metadata while verifying `socket.authorized` and `authorizationError`; untrusted, self-signed, or hostname-mismatched certificates never receive an `'ok'` status.
-- **XSS-Free Rendering & White-Label Export**: Static HTML reports (`dmarczero report` / Blob export) use zero CDNs, text-escaped rendering (zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `document.write`), and `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none';`), while Worker HTTP responses enforce strict HTTP security headers (`Content-Security-Policy` with `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`) since browsers ignore `frame-ancestors` in `<meta>` tags.
+- **XSS-Free Rendering & White-Label Export**: Static HTML reports (`node dist/cli.js report` / Blob export) use zero CDNs, text-escaped rendering (zero `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `document.write`), and `<meta http-equiv="Content-Security-Policy">` (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none';`), while Worker HTTP responses enforce strict HTTP security headers (`Content-Security-Policy` with `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`) since browsers ignore `frame-ancestors` in `<meta>` tags.
 - **SSRF-Protected Webhooks & Domain Validation**: Outbound alerts require HTTPS, allowlisted hosts (`discord.com`, `discordapp.com`, `api.telegram.org` with `TELEGRAM_CHAT_ID`, `hooks.slack.com`), private/loopback/IPv4/IPv6 blocking, `AbortSignal.timeout(...)`, and `redirect: 'manual'`. `MONITORED_DOMAINS` is validated as strict FQDNs.
 
 ## License

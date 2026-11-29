@@ -119,7 +119,21 @@ describe('cli: E2E offline workflow tests', () => {
     }
   });
 
-  it('rejects removed commercial verify-license command cleanly', async () => {
+  it('supports -v / --version and rejects removed commercial verify-license command cleanly', async () => {
+    const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'));
+    for (const flag of ['-v', '--version']) {
+      const cv = createCapturedRuntime();
+      const codeV = await runCli([flag], cv.runtime);
+      assert.equal(codeV, 0);
+      assert.equal(cv.out.join('\n').trim(), pkg.version);
+    }
+
+    const ch = createCapturedRuntime();
+    const codeH = await runCli(['--help'], ch.runtime);
+    assert.equal(codeH, 0);
+    assert.ok(ch.out.join('\n').includes(`DMARCZero v${pkg.version}`));
+    assert.ok(ch.out.join('\n').includes('node dist/cli.js'));
+
     const c = createCapturedRuntime();
     const code = await runCli(['verify-license', 'license.json'], c.runtime);
     assert.equal(code, 2);
